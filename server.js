@@ -48,6 +48,13 @@ setInterval(() => {
   for (const [code, p] of pending) if (p.expires < now) pending.delete(code);
 }, 60 * 1000);
 
+// ---------- status (visible at your server's web address) ----------
+const status = { bot: null, commandsRegistered: 0, error: null };
+process.on('unhandledRejection', e => {
+  console.error(e);
+  status.error = String((e && e.message) || e);
+});
+
 // ---------- Discord bot ----------
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers], // GuildMembers = welcome messages
@@ -90,7 +97,14 @@ const commands = [
 ].map(c => c.toJSON());
 
 client.once('ready', async () => {
-  await client.application.commands.set(commands);
+  status.bot = client.user.tag;
+  try {
+    const set = await client.application.commands.set(commands);
+    status.commandsRegistered = set.size;
+  } catch (e) {
+    status.error = 'Command registration failed: ' + e.message;
+    console.error(e);
+  }
   console.log(`Bot online as ${client.user.tag}`);
 });
 
@@ -232,11 +246,17 @@ client.on('interactionCreate', async interaction => {
   }
 });
 
-client.login(TOKEN);
+client.login(TOKEN).catch(e => {
+  status.error = 'Login failed: ' + e.message;
+  console.error(e);
+});
 
 // ---------- API for the game ----------
 const app = express();
 app.use(express.json());
+
+// Open your server's web address in a browser to see this
+app.get('/', (req, res) => res.json(status));
 
 app.use((req, res, next) => {
   if (API_KEY && req.get('x-api-key') !== API_KEY) return res.status(401).json({ error: 'bad key' });

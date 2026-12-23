@@ -5,6 +5,7 @@
 //   DISCORD_TOKEN      (required) bot token
 //   API_KEY            (required) long random text, same as in Unity
 //   LINKED_ROLE_ID     (optional) role given to linked players
+//   WEBSITE_URL, ITCH_URL, TIKTOK_URL, YOUTUBE_URL  (optional) links for /links and friends
 //   DATA_DIR           (optional) folder to save links in, e.g. /data if you add a Railway Volume
 
 const fs = require('fs');
@@ -12,7 +13,7 @@ const path = require('path');
 const express = require('express');
 const {
   Client, Events, GatewayIntentBits, SlashCommandBuilder, PermissionFlagsBits,
-  MessageFlags, EmbedBuilder,
+  MessageFlags, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
 } = require('discord.js');
 
 const TOKEN = (process.env.DISCORD_TOKEN || '').trim();
@@ -74,6 +75,16 @@ setInterval(() => {
   for (const [code, p] of pending) if (p.expires < now) pending.delete(code);
 }, 60 * 1000);
 
+// ---------- links (set the URLs as variables in Railway) ----------
+const LINKS = [
+  { name: 'website', label: 'Website', url: (process.env.WEBSITE_URL || '').trim() },
+  { name: 'itch',    label: 'itch.io', url: (process.env.ITCH_URL || '').trim() },
+  { name: 'tiktok',  label: 'TikTok',  url: (process.env.TIKTOK_URL || '').trim() },
+  { name: 'youtube', label: 'YouTube', url: (process.env.YOUTUBE_URL || '').trim() },
+];
+const validUrl = u => /^https?:\/\/\S+$/i.test(u);
+const linkButton = l => new ButtonBuilder().setLabel(l.label).setStyle(ButtonStyle.Link).setURL(l.url);
+
 // ---------- commands ----------
 const commands = [
   new SlashCommandBuilder()
@@ -108,6 +119,12 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .addUserOption(o => o.setName('user').setDescription('Who to unmute').setRequired(true)),
 ].map(c => c.toJSON());
+
+commands.push(
+  new SlashCommandBuilder().setName('links').setDescription('Get all of our links').toJSON(),
+  ...LINKS.map(l =>
+    new SlashCommandBuilder().setName(l.name).setDescription(`Get the ${l.label} link`).toJSON()),
+);
 
 // ---------- Discord bot ----------
 const client = new Client({
@@ -170,6 +187,25 @@ function cantModerate(interaction, target, flag) {
 async function handle(interaction) {
   const quiet = text => interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
   const name = interaction.commandName;
+
+  // ----- Links -----
+  const single = LINKS.find(l => l.name === name);
+  if (single) {
+    if (!validUrl(single.url)) return quiet(`The ${single.label} link isn't set up yet.`);
+    return interaction.reply({
+      content: `Here's our ${single.label}:`,
+      components: [new ActionRowBuilder().addComponents(linkButton(single))],
+    });
+  }
+
+  if (name === 'links') {
+    const ready = LINKS.filter(l => validUrl(l.url));
+    if (ready.length === 0) return quiet('The links aren\'t set up yet.');
+    return interaction.reply({
+      content: 'Here are all of our links:',
+      components: [new ActionRowBuilder().addComponents(ready.map(linkButton))],
+    });
+  }
 
   // ----- Linking -----
   if (name === 'link') {
@@ -327,6 +363,7 @@ app.get('/', (req, res) => {
     ...status,
     keySet: Boolean(API_KEY),
     linkedRoleSet: Boolean(LINKED_ROLE_ID),
+    linksSet: LINKS.filter(l => validUrl(l.url)).map(l => l.name),
     uptimeMinutes: Math.round((Date.now() - startedAt) / 60000),
   });
 });

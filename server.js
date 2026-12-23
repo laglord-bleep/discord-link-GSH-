@@ -1,11 +1,10 @@
 // Game Discord bot + API (v2)
-// Features: account linking, linked role, welcome messages, moderation, /profile, /stats
+// Features: account linking, linked role, moderation, /profile, /stats
 //
 // Env vars:
 //   DISCORD_TOKEN      (required) bot token
 //   API_KEY            (required) long random text, same as in Unity
 //   LINKED_ROLE_ID     (optional) role given to linked players
-//   WELCOME_CHANNEL_ID (optional) channel for welcome messages
 //   DATA_DIR           (optional) folder to save links in, e.g. /data if you add a Railway Volume
 
 const fs = require('fs');
@@ -19,7 +18,6 @@ const {
 const TOKEN = (process.env.DISCORD_TOKEN || '').trim();
 const API_KEY = (process.env.API_KEY || '').trim();
 const LINKED_ROLE_ID = (process.env.LINKED_ROLE_ID || '').trim();
-const WELCOME_CHANNEL_ID = (process.env.WELCOME_CHANNEL_ID || '').trim();
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || '.';
 const DB_FILE = path.join(DATA_DIR, 'links.json');
@@ -113,7 +111,7 @@ const commands = [
 
 // ---------- Discord bot ----------
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
+  intents: [GatewayIntentBits.Guilds],
 });
 
 // Commands are registered per server, so they show up instantly
@@ -140,16 +138,6 @@ client.once(Events.ClientReady, async () => {
 client.on(Events.GuildCreate, async guild => {
   status.guilds = client.guilds.cache.size;
   await registerCommands(guild);
-});
-
-// ----- Welcome messages -----
-client.on(Events.GuildMemberAdd, async member => {
-  const channel =
-    (WELCOME_CHANNEL_ID && member.guild.channels.cache.get(WELCOME_CHANNEL_ID)) ||
-    member.guild.systemChannel;
-  if (!channel) return;
-  channel.send(`Welcome to the server, ${member}! Get the code in the game and type \`/link\` to link your account.`)
-    .catch(() => {});
 });
 
 // ----- Linked role helpers -----

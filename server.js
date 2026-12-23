@@ -5,6 +5,7 @@
 //   DISCORD_TOKEN      (required) bot token
 //   API_KEY            (required) long random text, same as in Unity
 //   LINKED_ROLE_ID     (optional) role given to linked players
+//   BETA_ROLE_ID       (optional) role that can use the game; people with it get the /link message
 //   DATA_DIR           (optional) folder to save links in, e.g. /data if you add a Railway Volume
 
 const fs = require('fs');
@@ -18,6 +19,7 @@ const {
 const TOKEN = (process.env.DISCORD_TOKEN || '').trim();
 const API_KEY = (process.env.API_KEY || '').trim();
 const LINKED_ROLE_ID = (process.env.LINKED_ROLE_ID || '').trim();
+const BETA_ROLE_ID = (process.env.BETA_ROLE_ID || '').trim();
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || '.';
 const DB_FILE = path.join(DATA_DIR, 'links.json');
@@ -111,7 +113,7 @@ const commands = [
 
 // ---------- Discord bot ----------
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
 });
 
 // Commands are registered per server, so they show up instantly
@@ -282,6 +284,30 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
+// ----- Someone @mentions the bot -----
+client.on(Events.MessageCreate, async message => {
+  try {
+    if (message.author.bot || !message.guild) return;
+
+    // Counts a mention of the bot itself or of its own role
+    const mentioned =
+      message.mentions.users.has(client.user.id) ||
+      message.mentions.roles.some(r => r.tags && r.tags.botId === client.user.id);
+    if (!mentioned) return;
+
+    const name = message.author.username;
+    const hasBeta = !BETA_ROLE_ID || (message.member && message.member.roles.cache.has(BETA_ROLE_ID));
+
+    const text = hasBeta
+      ? `Hey ${name}! Do /link to link your account!`
+      : `Hey ${name}! Sorry, you can't access yet.`;
+
+    await message.reply({ content: text, allowedMentions: { repliedUser: false } });
+  } catch (e) {
+    problem('Mention reply failed:', e);
+  }
+});
+
 if (!TOKEN) problem('DISCORD_TOKEN is missing. Add it in Railway > Variables.');
 client.login(TOKEN).catch(e => problem('Login failed:', e));
 
@@ -306,6 +332,7 @@ app.get('/', (req, res) => {
     ...status,
     keySet: Boolean(API_KEY),
     linkedRoleSet: Boolean(LINKED_ROLE_ID),
+    betaRoleSet: Boolean(BETA_ROLE_ID),
     uptimeMinutes: Math.round((Date.now() - startedAt) / 60000),
   });
 });

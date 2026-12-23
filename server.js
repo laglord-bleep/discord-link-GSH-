@@ -384,7 +384,7 @@ app.post('/stats', (req, res) => {
     if (k.length > 30) continue;
     if (typeof v === 'number' || (typeof v === 'string' && v.length <= 50)) clean[k] = v;
   }
-  entry.stats = clean;
+  entry.stats = { ...(entry.stats || {}), ...clean };
   save();
   res.json({ ok: true });
 });

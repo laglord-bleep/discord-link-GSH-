@@ -1,32 +1,60 @@
-// Game Discord bot + API
+// Game Discord bot + API (v2)
 // Features: account linking, linked role, welcome messages, moderation, /profile, /stats
 //
 // Env vars:
 //   DISCORD_TOKEN      (required) bot token
-//   API_KEY            (required) any long random text, same as in Unity
+//   API_KEY            (required) long random text, same as in Unity
 //   LINKED_ROLE_ID     (optional) role given to linked players
 //   WELCOME_CHANNEL_ID (optional) channel for welcome messages
+//   DATA_DIR           (optional) folder to save links in, e.g. /data if you add a Railway Volume
 
 const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const {
-  Client, GatewayIntentBits, SlashCommandBuilder, PermissionFlagsBits,
+  Client, Events, GatewayIntentBits, SlashCommandBuilder, PermissionFlagsBits,
   MessageFlags, EmbedBuilder,
 } = require('discord.js');
 
-const TOKEN = process.env.DISCORD_TOKEN;
-const API_KEY = process.env.API_KEY;
-const LINKED_ROLE_ID = process.env.LINKED_ROLE_ID;
-const WELCOME_CHANNEL_ID = process.env.WELCOME_CHANNEL_ID;
+const TOKEN = (process.env.DISCORD_TOKEN || '').trim();
+const API_KEY = (process.env.API_KEY || '').trim();
+const LINKED_ROLE_ID = (process.env.LINKED_ROLE_ID || '').trim();
+const WELCOME_CHANNEL_ID = (process.env.WELCOME_CHANNEL_ID || '').trim();
 const PORT = process.env.PORT || 3000;
-const DB_FILE = 'links.json';
+const DATA_DIR = process.env.DATA_DIR || '.';
+const DB_FILE = path.join(DATA_DIR, 'links.json');
 const CODE_LIFETIME_MS = 10 * 60 * 1000;
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no confusing 0/O/1/I
+
+// ---------- status (shown at your server's web address) ----------
+const startedAt = Date.now();
+const status = { bot: null, guilds: 0, commandsPerServer: {}, errors: [] };
+
+function problem(text, err) {
+  console.error(text, err || '');
+  const line = err ? `${text} ${err.message || err}` : text;
+  if (!status.errors.includes(line)) status.errors.push(line);
+  if (status.errors.length > 10) status.errors.shift();
+}
+
+process.on('unhandledRejection', e => problem('Unhandled error:', e));
+process.on('uncaughtException', e => problem('Crash prevented:', e));
 
 // ---------- storage ----------
-let links = fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : {};
+let links = {};
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (fs.existsSync(DB_FILE)) links = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+} catch (e) {
+  problem('Could not read links file, starting empty:', e);
+}
+
+function save() {
+  try { fs.writeFileSync(DB_FILE, JSON.stringify(links, null, 2)); }
+  catch (e) { problem('Could not save links:', e); }
+}
+
 const pending = new Map(); // code -> { playerId, expires }
-const save = () => fs.writeFileSync(DB_FILE, JSON.stringify(links, null, 2));
 
 function makeCode() {
   let code;
@@ -48,26 +76,13 @@ setInterval(() => {
   for (const [code, p] of pending) if (p.expires < now) pending.delete(code);
 }, 60 * 1000);
 
-// ---------- status (visible at your server's web address) ----------
-const status = { bot: null, commandsRegistered: 0, error: null };
-process.on('unhandledRejection', e => {
-  console.error(e);
-  status.error = String((e && e.message) || e);
-});
-
-// ---------- Discord bot ----------
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers], // GuildMembers = welcome messages
-});
-
+// ---------- commands ----------
 const commands = [
   new SlashCommandBuilder()
     .setName('link').setDescription('Link your Discord account to the game')
-    .addStringOption(o => o.setName('code').setDescription('The code shown in the game').setRequired(true))
-    .setDMPermission(false),
+    .addStringOption(o => o.setName('code').setDescription('The code shown in the game').setRequired(true)),
   new SlashCommandBuilder()
-    .setName('unlink').setDescription('Unlink your Discord account from the game')
-    .setDMPermission(false),
+    .setName('unlink').setDescription('Unlink your Discord account from the game'),
   new SlashCommandBuilder()
     .setName('profile').setDescription('Show a linked game profile')
     .addUserOption(o => o.setName('user').setDescription('Whose profile (default: you)')),
@@ -76,40 +91,59 @@ const commands = [
     .addUserOption(o => o.setName('user').setDescription('Whose stats (default: you)')),
   new SlashCommandBuilder()
     .setName('kick').setDescription('Kick a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers).setDMPermission(false)
+    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
     .addUserOption(o => o.setName('user').setDescription('Who to kick').setRequired(true))
     .addStringOption(o => o.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder()
     .setName('ban').setDescription('Ban a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers).setDMPermission(false)
+    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
     .addUserOption(o => o.setName('user').setDescription('Who to ban').setRequired(true))
     .addStringOption(o => o.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder()
     .setName('timeout').setDescription('Mute a member for a while')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers).setDMPermission(false)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .addUserOption(o => o.setName('user').setDescription('Who to mute').setRequired(true))
     .addIntegerOption(o => o.setName('minutes').setDescription('How long').setRequired(true).setMinValue(1).setMaxValue(40320))
     .addStringOption(o => o.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder()
     .setName('untimeout').setDescription('Remove a mute')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers).setDMPermission(false)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
     .addUserOption(o => o.setName('user').setDescription('Who to unmute').setRequired(true)),
 ].map(c => c.toJSON());
 
-client.once('ready', async () => {
-  status.bot = client.user.tag;
+// ---------- Discord bot ----------
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
+});
+
+// Commands are registered per server, so they show up instantly
+// and can't clash with your app's own "launch" command.
+async function registerCommands(guild) {
   try {
-    const set = await client.application.commands.set(commands);
-    status.commandsRegistered = set.size;
+    const set = await guild.commands.set(commands);
+    status.commandsPerServer[guild.name] = set.size;
+    console.log(`Registered ${set.size} commands in ${guild.name}`);
   } catch (e) {
-    status.error = 'Command registration failed: ' + e.message;
-    console.error(e);
+    let hint = '';
+    if (e.code === 50001) hint = ' (Missing access: re-invite the bot with the applications.commands scope)';
+    problem(`Could not register commands in ${guild.name}:`, e.message + hint);
   }
+}
+
+client.once(Events.ClientReady, async () => {
+  status.bot = client.user.tag;
+  status.guilds = client.guilds.cache.size;
   console.log(`Bot online as ${client.user.tag}`);
+  for (const guild of client.guilds.cache.values()) await registerCommands(guild);
+});
+
+client.on(Events.GuildCreate, async guild => {
+  status.guilds = client.guilds.cache.size;
+  await registerCommands(guild);
 });
 
 // ----- Welcome messages -----
-client.on('guildMemberAdd', async member => {
+client.on(Events.GuildMemberAdd, async member => {
   const channel =
     (WELCOME_CHANNEL_ID && member.guild.channels.cache.get(WELCOME_CHANNEL_ID)) ||
     member.guild.systemChannel;
@@ -121,7 +155,8 @@ client.on('guildMemberAdd', async member => {
 // ----- Linked role helpers -----
 async function addLinkedRole(member) {
   if (!LINKED_ROLE_ID) return true;
-  try { await member.roles.add(LINKED_ROLE_ID); return true; } catch { return false; }
+  try { await member.roles.add(LINKED_ROLE_ID); return true; }
+  catch (e) { problem('Could not give linked role:', e); return false; }
 }
 
 async function removeLinkedRole(entry) {
@@ -144,8 +179,7 @@ function cantModerate(interaction, target, flag) {
   return null;
 }
 
-client.on('interactionCreate', async interaction => {
-  if (!interaction.isChatInputCommand()) return;
+async function handle(interaction) {
   const quiet = text => interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
   const name = interaction.commandName;
 
@@ -172,7 +206,7 @@ client.on('interactionCreate', async interaction => {
 
     const roleOk = await addLinkedRole(interaction.member);
     return quiet(`Linked! The game will now show **${links[entry.playerId].username}**.` +
-      (roleOk ? '' : '\n(I couldn\'t give you the linked role. Ask an admin to check my permissions.)'));
+      (roleOk ? '' : '\n(I couldn\'t give you the linked role. Ask an admin to move my role above it.)'));
   }
 
   if (name === 'unlink') {
@@ -209,19 +243,19 @@ client.on('interactionCreate', async interaction => {
   if (name === 'kick') {
     const target = interaction.options.getMember('user');
     const reason = interaction.options.getString('reason') || 'No reason given';
-    const problem = cantModerate(interaction, target, 'kickable');
-    if (problem) return quiet(problem);
+    const why = cantModerate(interaction, target, 'kickable');
+    if (why) return quiet(why);
     await target.kick(`${reason} (by ${interaction.user.tag})`);
     return interaction.reply(`Kicked **${target.user.username}**. Reason: ${reason}`);
   }
 
   if (name === 'ban') {
     const user = interaction.options.getUser('user');
-    const target = interaction.options.getMember('user'); // may be null if they left
+    const target = interaction.options.getMember('user'); // null if they left
     const reason = interaction.options.getString('reason') || 'No reason given';
     if (target) {
-      const problem = cantModerate(interaction, target, 'bannable');
-      if (problem) return quiet(problem);
+      const why = cantModerate(interaction, target, 'bannable');
+      if (why) return quiet(why);
     }
     await interaction.guild.members.ban(user, { reason: `${reason} (by ${interaction.user.tag})` });
     return interaction.reply(`Banned **${user.username}**. Reason: ${reason}`);
@@ -231,32 +265,62 @@ client.on('interactionCreate', async interaction => {
     const target = interaction.options.getMember('user');
     const minutes = interaction.options.getInteger('minutes');
     const reason = interaction.options.getString('reason') || 'No reason given';
-    const problem = cantModerate(interaction, target, 'moderatable');
-    if (problem) return quiet(problem);
+    const why = cantModerate(interaction, target, 'moderatable');
+    if (why) return quiet(why);
     await target.timeout(minutes * 60 * 1000, `${reason} (by ${interaction.user.tag})`);
     return interaction.reply(`Muted **${target.user.username}** for ${minutes} minute(s). Reason: ${reason}`);
   }
 
   if (name === 'untimeout') {
     const target = interaction.options.getMember('user');
-    const problem = cantModerate(interaction, target, 'moderatable');
-    if (problem) return quiet(problem);
+    const why = cantModerate(interaction, target, 'moderatable');
+    if (why) return quiet(why);
     await target.timeout(null);
     return interaction.reply(`Unmuted **${target.user.username}**.`);
   }
+}
+
+client.on(Events.InteractionCreate, async interaction => {
+  if (!interaction.isChatInputCommand()) return;
+  try {
+    await handle(interaction);
+  } catch (e) {
+    problem(`/${interaction.commandName} failed:`, e);
+    const msg = { content: 'Something went wrong. Try again in a moment.', flags: MessageFlags.Ephemeral };
+    try {
+      if (interaction.replied || interaction.deferred) await interaction.followUp(msg);
+      else await interaction.reply(msg);
+    } catch { /* ignore */ }
+  }
 });
 
-client.login(TOKEN).catch(e => {
-  status.error = 'Login failed: ' + e.message;
-  console.error(e);
-});
+if (!TOKEN) problem('DISCORD_TOKEN is missing. Add it in Railway > Variables.');
+client.login(TOKEN).catch(e => problem('Login failed:', e));
 
 // ---------- API for the game ----------
 const app = express();
-app.use(express.json());
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '10kb' }));
 
-// Open your server's web address in a browser to see this
-app.get('/', (req, res) => res.json(status));
+// Simple rate limit: 120 requests per minute per address
+const hits = new Map();
+setInterval(() => hits.clear(), 60 * 1000);
+app.use((req, res, next) => {
+  const n = (hits.get(req.ip) || 0) + 1;
+  hits.set(req.ip, n);
+  if (n > 120) return res.status(429).json({ error: 'slow down' });
+  next();
+});
+
+// Open your server's web address in a browser to see this (no secrets in it)
+app.get('/', (req, res) => {
+  res.json({
+    ...status,
+    keySet: Boolean(API_KEY),
+    linkedRoleSet: Boolean(LINKED_ROLE_ID),
+    uptimeMinutes: Math.round((Date.now() - startedAt) / 60000),
+  });
+});
 
 app.use((req, res, next) => {
   if (API_KEY && req.get('x-api-key') !== API_KEY) return res.status(401).json({ error: 'bad key' });
